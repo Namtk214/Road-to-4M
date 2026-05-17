@@ -791,7 +791,12 @@ def get_arrayrecord_dataloader(data_pattern, batch_size, is_training=True, seed=
         def map(self, record_bytes):
             parsed = pickle.loads(record_bytes)
 
-            latent = parsed["latent"] # numpy array shape: (4, 32, 32)
+            if "latent" in parsed:
+                latent = parsed["latent"]     # (4, 32, 32)
+            elif "moments" in parsed:
+                latent = parsed["moments"][:4]  # Use raw mean from (8, 32, 32)
+            else:
+                raise KeyError(f"Record has neither 'latent' nor 'moments'. Keys: {list(parsed.keys())}")
             label = parsed["label"]
 
             # Patchify the latent to DiT input (256, 16)
@@ -1513,65 +1518,337 @@ def main():
         wandb.define_metric("*", step_metric="train/step")
     logger = AsyncWandbLogger(enabled=not args.no_wandb)
 
-    # ── Model, state, EMA ─────────────────────────────────────────────────────
-    rng = jax.random.PRNGKey(42)
-    state, ema_params = create_train_state(rng, config, args.learning_rate, args.grad_clip)
+    # ── Helper: align checkpoint keys (CheckpointDiTBlock ↔ DiTBlock) ────────
+    def _align_keys(d, reference_keys):
+        """Recursively rename checkpoint keys to match the model's param structure.
 
-    # ── Resume from checkpoint if requested ───────────────────────────────────
+        Flax nn.remat wraps DiTBlock → CheckpointDiTBlock. Checkpoints saved
+        with/without remat will have mismatched keys. This function detects the
+        direction of mismatch and renames accordingly.
+        """
+        if not isinstance(d, dict):
+            return d
+        new_d = {}
+        for k, v in d.items():
+            new_key = k
+            if k.startswith("CheckpointDiTBlock_"):
+                plain_key = k.replace("CheckpointDiTBlock_", "DiTBlock_", 1)
+                if plain_key in reference_keys and k not in reference_keys:
+                    new_key = plain_key
+            elif k.startswith("DiTBlock_"):
+                remat_key = k.replace("DiTBlock_", "CheckpointDiTBlock_", 1)
+                if remat_key in reference_keys and k not in reference_keys:
+                    new_key = remat_key
+            # Recurse into nested dicts; pass child reference keys if available
+            child_ref = reference_keys
+            if isinstance(reference_keys, dict) and new_key in reference_keys:
+                child_val = reference_keys[new_key]
+                if isinstance(child_val, dict):
+                    child_ref = child_val
+                elif hasattr(child_val, 'keys'):
+                    child_ref = dict(child_val)
+            new_d[new_key] = _align_keys(v, child_ref)
+        return new_d
+
+    def _harmonize_num_classes(ckpt_params, model_params):
+        """Auto-detect and fix num_classes mismatch in LabelEmbedder embedding.
+
+        If the checkpoint was saved with a different num_classes (e.g. 1001 for
+        CFG dropout vs 1000), crop or pad the embedding table to match.
+        """
+        def _find_label_embedding(p, path=""):
+            """Walk the param tree to find the LabelEmbedder's Embed_0 embedding."""
+            if not isinstance(p, dict):
+                return None, None
+            for k, v in p.items():
+                full = f"{path}/{k}"
+                if k == "LabelEmbedder_0":
+                    embed = v.get("Embed_0", {}).get("embedding", None)
+                    if embed is not None:
+                        return embed, full + "/Embed_0/embedding"
+                result, rpath = _find_label_embedding(v, full)
+                if result is not None:
+                    return result, rpath
+            return None, None
+
+        ckpt_emb, ckpt_path = _find_label_embedding(ckpt_params)
+        model_emb, model_path = _find_label_embedding(model_params)
+
+        if ckpt_emb is None or model_emb is None:
+            return ckpt_params  # Can't find embedding — skip
+
+        ckpt_nc = ckpt_emb.shape[0]
+        model_nc = model_emb.shape[0]
+
+        if ckpt_nc == model_nc:
+            return ckpt_params  # Already matched
+
+        log_stage(
+            f"[harmonize] num_classes mismatch: checkpoint={ckpt_nc} vs model={model_nc} "
+            f"at {ckpt_path}. Auto-adjusting..."
+        )
+
+        if ckpt_nc > model_nc:
+            # Crop
+            new_emb = ckpt_emb[:model_nc]
+        else:
+            # Pad with zeros
+            pad_shape = list(ckpt_emb.shape)
+            pad_shape[0] = model_nc - ckpt_nc
+            pad = jnp.zeros(pad_shape, dtype=ckpt_emb.dtype)
+            new_emb = jnp.concatenate([ckpt_emb, pad], axis=0)
+
+        # Walk down and replace
+        def _set_nested(d, keys, val):
+            if len(keys) == 1:
+                d[keys[0]] = val
+                return
+            _set_nested(d[keys[0]], keys[1:], val)
+
+        # ckpt_path is like /LabelEmbedder_0/Embed_0/embedding
+        path_parts = [p for p in ckpt_path.split("/") if p]
+        _set_nested(ckpt_params, path_parts, new_emb)
+        log_stage(f"[harmonize] Adjusted embedding: {ckpt_nc} → {model_nc}")
+        return ckpt_params
+
+    # ── GCS mount path for checkpoints (read directly, no download) ───────
+    GCS_MOUNT_CKPT = "/home/minhhieuntt0805/gcs_data/Layersync-ckpt-jax/Layersync-ckpt-jax"
+
+    # ── Model, state, EMA — init on CPU to avoid TPU OOM ─────────────────
+    rng = jax.random.PRNGKey(42)
+    cpu_device = jax.devices("cpu")[0]
+    log_stage("Initializing model on CPU to avoid TPU OOM...")
+    with jax.default_device(cpu_device):
+        state, ema_params = create_train_state(rng, config, args.learning_rate, args.grad_clip)
+
+    # ── Resume from checkpoint if requested ───────────────────────────────
     resumed_step = 0
     if args.resume:
         import flax.serialization
 
-        # Build template for the full training checkpoint dict
-        train_ckpt_template = {
-            'params': state.params,
-            'opt_state': state.opt_state,
-            'step': 0,
-        }
+        model_param_keys = set(state.params.keys())
+        log_stage(f"Model param top-level keys: {sorted(model_param_keys)[:5]}...")
 
-        restored_ckpt = None
-        # 1. Try msgpack first (most reliable on Kaggle)
-        msgpack_files = sorted(glob.glob(os.path.join(args.ckpt_dir, "checkpoint_*.msgpack")))
-        if msgpack_files:
-            latest = msgpack_files[-1]
-            log_stage(f"Resuming from msgpack: {os.path.basename(latest)}")
-            with open(latest, "rb") as f:
-                restored_ckpt = flax.serialization.from_bytes(train_ckpt_template, f.read())
-            resumed_step = int(restored_ckpt['step'])
-        # 2. Try orbax/flax checkpoints
-        elif checkpoints is not None:
-            try:
-                restored_ckpt = checkpoints.restore_checkpoint(args.ckpt_dir, train_ckpt_template)
-                if restored_ckpt is not train_ckpt_template:
-                    resumed_step = int(restored_ckpt['step'])
-                else:
-                    restored_ckpt = None
-            except Exception as e:
-                log_stage(f"flax.checkpoints restore failed: {e}")
+        def _ckpt_step_key(path):
+            """Extract numeric step from checkpoint filename for sorting."""
+            import re
+            m = re.search(r'checkpoint_(\d+)', os.path.basename(path))
+            return int(m.group(1)) if m else 0
 
-        if restored_ckpt is not None:
-            state = state.replace(
-                params=restored_ckpt['params'],
-                opt_state=restored_ckpt['opt_state'],
-                step=resumed_step,
+        def _find_ckpt_files(search_dir):
+            """Find checkpoint files in a directory, return (msgpack_files, raw_files) sorted by step."""
+            msgpack_files = sorted(
+                glob.glob(os.path.join(search_dir, "checkpoint_*.msgpack")),
+                key=_ckpt_step_key,
             )
-            log_stage(f"Resumed train_state (params + optimizer) at step {resumed_step}")
+            raw_files = sorted(
+                (f for f in glob.glob(os.path.join(search_dir, "checkpoint_*"))
+                 if not f.endswith(".msgpack") and os.path.isfile(f)),
+                key=_ckpt_step_key,
+            )
+            return msgpack_files, raw_files
 
-        # Restore EMA params
-        ema_dir = os.path.join(args.ckpt_dir, "ema")
-        ema_msgpack = sorted(glob.glob(os.path.join(ema_dir, "checkpoint_*.msgpack")))
-        if ema_msgpack:
-            with open(ema_msgpack[-1], "rb") as f:
-                ema_params = flax.serialization.from_bytes(ema_params, f.read())
-            log_stage(f"Resumed EMA params from {ema_dir}")
-        elif checkpoints is not None:
-            try:
-                restored_ema = checkpoints.restore_checkpoint(ema_dir, ema_params)
-                if restored_ema is not ema_params:
-                    ema_params = restored_ema
-                    log_stage(f"Resumed EMA params from {ema_dir}")
-            except Exception:
-                pass
+        def _load_raw_no_template(filepath):
+            """Load a msgpack checkpoint WITHOUT a template (raw dict)."""
+            log_stage(f"Loading raw checkpoint: {filepath} ({os.path.getsize(filepath)} bytes)...")
+            with open(filepath, "rb") as f:
+                data = flax.serialization.from_bytes(None, f.read())
+            log_stage(f"Raw checkpoint loaded. Type={type(data).__name__}")
+            return data
+
+        # ── Resolve checkpoint directory ──────────────────────────────────
+        # Priority: local ckpt_dir → GCS mount
+        ckpt_dir = args.ckpt_dir
+        ema_dir = os.path.join(ckpt_dir, "ema")
+        local_msgpack, local_raw = _find_ckpt_files(ckpt_dir)
+
+        if not local_msgpack and not local_raw:
+            # Fallback: read directly from GCS mount
+            if os.path.isdir(GCS_MOUNT_CKPT):
+                log_stage(f"No local checkpoints. Reading from GCS mount: {GCS_MOUNT_CKPT}")
+                ckpt_dir = GCS_MOUNT_CKPT
+                ema_dir = os.path.join(GCS_MOUNT_CKPT, "ema")
+            else:
+                log_stage(f"GCS mount not available at {GCS_MOUNT_CKPT}")
+
+        # ── Load main checkpoint (params + opt_state + step) ──────────────
+        with jax.default_device(cpu_device):
+            restored_ckpt = None
+            msgpack_files, raw_files = _find_ckpt_files(ckpt_dir)
+
+            # 1. Try msgpack first
+            if msgpack_files:
+                latest = msgpack_files[-1]
+                log_stage(f"Resuming from msgpack: {os.path.basename(latest)}")
+                try:
+                    with open(latest, "rb") as f:
+                        restored_ckpt = flax.serialization.from_bytes(
+                            {'params': state.params, 'opt_state': state.opt_state, 'step': 0},
+                            f.read(),
+                        )
+                    resumed_step = int(restored_ckpt['step'])
+                except Exception as e:
+                    log_stage(f"Msgpack template restore failed: {e}")
+                    # Try raw load + align
+                    try:
+                        restored_ckpt = _load_raw_no_template(latest)
+                        if isinstance(restored_ckpt, dict) and 'params' in restored_ckpt:
+                            restored_ckpt['params'] = _align_keys(restored_ckpt['params'], state.params)
+                            restored_ckpt['params'] = _harmonize_num_classes(restored_ckpt['params'], state.params)
+                            resumed_step = int(restored_ckpt.get('step', 0))
+                    except Exception as e2:
+                        log_stage(f"Msgpack raw restore also failed: {e2}")
+
+            # 2. Try raw files (flax.training.checkpoints format without .msgpack ext)
+            if restored_ckpt is None and raw_files:
+                latest_raw = raw_files[-1]
+                log_stage(f"Trying raw checkpoint: {os.path.basename(latest_raw)}")
+                try:
+                    raw_data = _load_raw_no_template(latest_raw)
+                    if isinstance(raw_data, dict):
+                        if 'params' in raw_data:
+                            raw_data['params'] = _align_keys(raw_data['params'], state.params)
+                            raw_data['params'] = _harmonize_num_classes(raw_data['params'], state.params)
+                            resumed_step = int(raw_data.get('step', 0))
+                            restored_ckpt = raw_data
+                            log_stage(f"Raw checkpoint loaded at step {resumed_step}")
+                        else:
+                            log_stage(f"Raw checkpoint has no 'params' key. Keys: {list(raw_data.keys())[:10]}")
+                except Exception as e:
+                    log_stage(f"Raw checkpoint load failed: {e}")
+
+            # 3. Try native Orbax PyTreeCheckpointer
+            if restored_ckpt is None:
+                try:
+                    import orbax.checkpoint as ocp
+                    orbax_ckpt_dirs = sorted(
+                        d for d in glob.glob(os.path.join(ckpt_dir, "checkpoint_*"))
+                        if os.path.isdir(d)
+                    )
+                    if orbax_ckpt_dirs:
+                        latest_orbax = orbax_ckpt_dirs[-1]
+                        log_stage(f"Trying Orbax native restore: {latest_orbax}")
+                        checkpointer = ocp.PyTreeCheckpointer()
+                        raw_data = checkpointer.restore(latest_orbax)
+                        if isinstance(raw_data, dict) and 'params' in raw_data:
+                            raw_data['params'] = _align_keys(raw_data['params'], state.params)
+                            raw_data['params'] = _harmonize_num_classes(raw_data['params'], state.params)
+                            resumed_step = int(raw_data.get('step', 0))
+                            restored_ckpt = raw_data
+                            log_stage(f"Orbax checkpoint loaded at step {resumed_step}")
+                except Exception as e:
+                    log_stage(f"Orbax native restore failed: {e}")
+
+            # ── Apply restored checkpoint to state ────────────────────────
+            if restored_ckpt is not None and isinstance(restored_ckpt, dict):
+                restored_params = restored_ckpt.get('params', None)
+                restored_opt = restored_ckpt.get('opt_state', None)
+
+                if restored_params is not None:
+                    # Convert all arrays to jnp on CPU
+                    restored_params = jax.tree_util.tree_map(jnp.asarray, restored_params)
+
+                    # Validate opt_state structure: raw-loaded opt_state is often
+                    # a plain dict that doesn't match optax's internal NamedTuple
+                    # structure, causing "number of updates and states has to be
+                    # the same in chain" errors. Only use it if tree structure matches exactly.
+                    opt_state_valid = False
+                    if restored_opt is not None:
+                        try:
+                            restored_opt = jax.tree_util.tree_map(jnp.asarray, restored_opt)
+                            struct_restored = jax.tree_util.tree_structure(restored_opt)
+                            struct_expected = jax.tree_util.tree_structure(state.opt_state)
+                            if struct_restored == struct_expected:
+                                opt_state_valid = True
+                                log_stage("opt_state tree structure matches exactly, restoring optimizer")
+                            else:
+                                log_stage(
+                                    "[WARN] opt_state tree structure mismatch (dict vs NamedTuple or key mismatch). "
+                                    "Discarding opt_state, optimizer will reset."
+                                )
+                        except Exception as e:
+                            log_stage(f"[WARN] opt_state validation failed: {e}. Discarding.")
+
+                    if opt_state_valid:
+                        state = state.replace(
+                            params=restored_params,
+                            opt_state=restored_opt,
+                            step=resumed_step,
+                        )
+                        log_stage(f"Resumed train_state (params + optimizer) at step {resumed_step}")
+                    else:
+                        # Only params — reset optimizer
+                        state = state.replace(
+                            params=restored_params,
+                            step=resumed_step,
+                        )
+                        log_stage(f"Resumed params-only at step {resumed_step} (optimizer state reset)")
+
+            # ── Restore EMA params ────────────────────────────────────────
+            ema_restored = False
+            ema_msgpack, ema_raw = _find_ckpt_files(ema_dir)
+
+            # 1. Try msgpack EMA
+            if ema_msgpack and not ema_restored:
+                latest_ema = ema_msgpack[-1]
+                log_stage(f"Loading EMA from msgpack: {os.path.basename(latest_ema)}")
+                try:
+                    with open(latest_ema, "rb") as f:
+                        ema_params = flax.serialization.from_bytes(ema_params, f.read())
+                    ema_restored = True
+                    log_stage(f"Resumed EMA params from msgpack")
+                except Exception as e:
+                    log_stage(f"EMA msgpack template restore failed: {e}")
+                    # Try raw load + align
+                    try:
+                        raw_ema = _load_raw_no_template(latest_ema)
+                        raw_ema = _align_keys(raw_ema, state.params)
+                        raw_ema = _harmonize_num_classes(raw_ema, state.params)
+                        ema_params = jax.tree_util.tree_map(jnp.asarray, raw_ema)
+                        ema_restored = True
+                        log_stage(f"Resumed EMA from msgpack (raw + key-aligned)")
+                    except Exception as e2:
+                        log_stage(f"EMA msgpack raw restore also failed: {e2}")
+
+            # 2. Try raw EMA files
+            if ema_raw and not ema_restored:
+                latest_ema_raw = ema_raw[-1]
+                log_stage(f"Loading EMA from raw file: {os.path.basename(latest_ema_raw)}")
+                try:
+                    raw_ema = _load_raw_no_template(latest_ema_raw)
+                    raw_ema = _align_keys(raw_ema, state.params)
+                    raw_ema = _harmonize_num_classes(raw_ema, state.params)
+                    ema_params = jax.tree_util.tree_map(jnp.asarray, raw_ema)
+                    ema_restored = True
+                    log_stage(f"Resumed EMA from raw file (key-aligned)")
+                except Exception as e:
+                    log_stage(f"Raw EMA load failed: {e}")
+
+            # 3. Try Orbax native EMA
+            if not ema_restored:
+                try:
+                    import orbax.checkpoint as ocp
+                    orbax_ema_dirs = sorted(
+                        d for d in glob.glob(os.path.join(ema_dir, "checkpoint_*"))
+                        if os.path.isdir(d)
+                    )
+                    if orbax_ema_dirs:
+                        latest_orbax_ema = orbax_ema_dirs[-1]
+                        log_stage(f"Trying Orbax native EMA restore: {latest_orbax_ema}")
+                        checkpointer = ocp.PyTreeCheckpointer()
+                        raw_ema = checkpointer.restore(latest_orbax_ema)
+                        raw_ema = _align_keys(raw_ema, state.params)
+                        raw_ema = _harmonize_num_classes(raw_ema, state.params)
+                        ema_params = jax.tree_util.tree_map(jnp.asarray, raw_ema)
+                        ema_restored = True
+                        log_stage(f"Resumed EMA from Orbax native")
+                except Exception as e:
+                    log_stage(f"Orbax EMA restore failed: {e}")
+
+            # 4. If EMA still not restored, copy from main params
+            if not ema_restored and restored_ckpt is not None:
+                log_stage("[WARN] EMA not restored — copying from main params as fallback")
+                ema_params = jax.tree_util.tree_map(lambda x: x, state.params)
 
         if resumed_step == 0:
             log_stage("No checkpoint found, starting fresh.")

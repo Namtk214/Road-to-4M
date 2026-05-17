@@ -1,0 +1,6 @@
+checkpoints/
+wandb/
+__pycache__/
+*.pyc
+*.log
+train_log.txt
