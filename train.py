@@ -155,17 +155,22 @@ class VAEDecodeSubprocess:
 
     def __init__(self, vae_model: str, vae_hf_config: str = "stabilityai/sd-vae-ft-ema"):
         import subprocess
+        # Force CPU-only JAX in subprocess — tránh subprocess kế thừa JAX_PLATFORMS=tpu,cpu
+        # từ process cha và thử chiếm TPU đang bị train.py dùng → ABORTED
+        child_env = os.environ.copy()
+        child_env["JAX_PLATFORMS"] = "cpu"
+        child_env["CUDA_VISIBLE_DEVICES"] = ""
         self._proc = subprocess.Popen(
             [sys.executable, "-c", _VAE_WORKER_SCRIPT, vae_model, vae_hf_config],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,  # DEVNULL: tránh pipe buffer bị đầy do diffusers warnings
+            env=child_env,
         )
         ready = self._proc.stdout.readline().strip()
         if ready != b"READY":
-            err = self._proc.stderr.read(4096).decode(errors="replace")
             raise RuntimeError(
-                f"VAE worker failed to start.\nstdout: {ready!r}\nstderr: {err}"
+                f"VAE worker failed to start.\nstdout: {ready!r}"
             )
 
     def decode(self, latents_nchw):
@@ -791,7 +796,14 @@ def get_arrayrecord_dataloader(data_pattern, batch_size, is_training=True, seed=
         def map(self, record_bytes):
             parsed = pickle.loads(record_bytes)
 
-            latent = parsed["latent"] # numpy array shape: (4, 32, 32)
+            if "latent" in parsed:
+                latent = parsed["latent"]  # (4, 32, 32) raw unscaled
+            elif "moments" in parsed:
+                # moments = concat(mean, logvar), shape (8, 32, 32)
+                # Use raw mean directly — matches Kaggle reference (std≈0.85, no scale)
+                latent = parsed["moments"][:4]  # (4, 32, 32)
+            else:
+                raise KeyError(f"Expected 'latent' or 'moments', got: {list(parsed.keys())}")
             label = parsed["label"]
 
             # Patchify the latent to DiT input (256, 16)
@@ -1461,7 +1473,7 @@ def main():
     _tpu_init_attempts = 3
     for _attempt in range(_tpu_init_attempts):
         try:
-            num_devices = jax.device_count()
+            _global_device_count = jax.device_count()
             break
         except Exception as exc:
             if _attempt < _tpu_init_attempts - 1 and "busy" in str(exc).lower():
@@ -1473,12 +1485,25 @@ def main():
                     "Hint: run `sudo pkill -9 -f train.py && sleep 3` in the notebook to release the TPU lock."
                 ) from exc
 
-    if args.batch_size % num_devices != 0:
-        raise ValueError(f"--batch-size ({args.batch_size}) must be divisible by device count ({num_devices})")
-    local_batch_size = args.batch_size // num_devices
+    # ── Multi-host setup ──────────────────────────────────────────────────────
+    num_processes = jax.process_count()
+    process_index = jax.process_index()
+    is_main_process = process_index == 0
+    num_devices = jax.local_device_count()  # For pmap: use LOCAL devices
+    per_process_batch = args.batch_size // num_processes
+
+    if args.batch_size % _global_device_count != 0:
+        raise ValueError(f"--batch-size ({args.batch_size}) must be divisible by global device count ({_global_device_count})")
+    if per_process_batch % num_devices != 0:
+        raise ValueError(f"per-process batch ({per_process_batch}) must be divisible by local device count ({num_devices})")
+    local_batch_size = per_process_batch // num_devices
     accum_steps = args.grad_accum_steps
     effective_batch = args.batch_size * accum_steps
-    log_stage(f"TPU Cores: {num_devices}. Global Batch: {args.batch_size}, Local Batch: {local_batch_size}")
+    log_stage(
+        f"Process {process_index}/{num_processes} | "
+        f"Global Devices: {_global_device_count}, Local Devices: {num_devices} | "
+        f"Global Batch: {args.batch_size}, Per-Process Batch: {per_process_batch}, Per-Device Batch: {local_batch_size}"
+    )
     if accum_steps > 1:
         log_stage(f"Gradient accumulation: {accum_steps} steps, effective batch: {effective_batch}")
 
@@ -1506,81 +1531,200 @@ def main():
     else:
         log_stage("LayerSync DISABLED: lambda=0.0")
 
-    # ── WandB ─────────────────────────────────────────────────────────────────
-    if not args.no_wandb:
+    # ── WandB (main process only) ─────────────────────────────────────────────
+    if not args.no_wandb and is_main_process:
         wandb.init(project=args.wandb_project, config=vars(args))
         wandb.define_metric("train/step")
         wandb.define_metric("*", step_metric="train/step")
-    logger = AsyncWandbLogger(enabled=not args.no_wandb)
+    logger = AsyncWandbLogger(enabled=not args.no_wandb and is_main_process)
 
-    # ── Model, state, EMA ─────────────────────────────────────────────────────
-    rng = jax.random.PRNGKey(42)
-    state, ema_params = create_train_state(rng, config, args.learning_rate, args.grad_clip)
+    # ── Model, state, EMA (init on CPU to avoid single-chip OOM) ──────────────
+    cpu_device = jax.devices('cpu')[0]
+    log_stage(f"Initializing model on CPU to avoid single-chip OOM…")
+    with jax.default_device(cpu_device):
+        rng = jax.random.PRNGKey(42)
+        state, ema_params = create_train_state(rng, config, args.learning_rate, args.grad_clip)
 
-    # ── Resume from checkpoint if requested ───────────────────────────────────
-    resumed_step = 0
-    if args.resume:
-        import flax.serialization
+        # ── Resume from checkpoint if requested ───────────────────────────────
+        resumed_step = 0
+        if args.resume:
+            import flax.serialization
 
-        # Build template for the full training checkpoint dict
-        train_ckpt_template = {
-            'params': state.params,
-            'opt_state': state.opt_state,
-            'step': 0,
-        }
+            # Build template for the full training checkpoint dict
+            train_ckpt_template = {
+                'params': state.params,
+                'opt_state': state.opt_state,
+                'step': 0,
+            }
 
-        restored_ckpt = None
-        # 1. Try msgpack first (most reliable on Kaggle)
-        msgpack_files = sorted(glob.glob(os.path.join(args.ckpt_dir, "checkpoint_*.msgpack")))
-        if msgpack_files:
-            latest = msgpack_files[-1]
-            log_stage(f"Resuming from msgpack: {os.path.basename(latest)}")
-            with open(latest, "rb") as f:
-                restored_ckpt = flax.serialization.from_bytes(train_ckpt_template, f.read())
-            resumed_step = int(restored_ckpt['step'])
-        # 2. Try orbax/flax checkpoints
-        elif checkpoints is not None:
-            try:
-                restored_ckpt = checkpoints.restore_checkpoint(args.ckpt_dir, train_ckpt_template)
-                if restored_ckpt is not train_ckpt_template:
-                    resumed_step = int(restored_ckpt['step'])
+            def _ckpt_sort_key(path):
+                """Extract numeric step from checkpoint filename for correct sorting."""
+                import re as _re
+                m = _re.search(r'checkpoint_(\d+)', os.path.basename(path))
+                return int(m.group(1)) if m else 0
+
+            def _is_orbax_dir(path):
+                """Check if a directory is an Orbax-format checkpoint."""
+                if not os.path.isdir(path):
+                    return False
+                contents = os.listdir(path)
+                return '_METADATA' in contents or 'manifest.ocdbt' in contents
+
+            def _find_checkpoint_entries(ckpt_dir):
+                """Find all checkpoint entries (files and Orbax dirs), sorted by step.
+
+                Returns list of (path, kind) where kind is 'msgpack', 'bare', or 'orbax'.
+                """
+                entries = []
+                for p in sorted(glob.glob(os.path.join(ckpt_dir, "checkpoint_*")), key=_ckpt_sort_key):
+                    if os.path.isfile(p):
+                        kind = 'msgpack' if p.endswith('.msgpack') else 'bare'
+                        entries.append((p, kind))
+                    elif _is_orbax_dir(p):
+                        entries.append((p, 'orbax'))
+                return entries
+
+            def _find_checkpoint_files(ckpt_dir):
+                """Find checkpoint files only (msgpack or bare), for backward compat."""
+                msgpack_files = sorted(glob.glob(os.path.join(ckpt_dir, "checkpoint_*.msgpack")), key=_ckpt_sort_key)
+                if msgpack_files:
+                    return msgpack_files
+                bare_files = sorted(
+                    (p for p in glob.glob(os.path.join(ckpt_dir, "checkpoint_*"))
+                    if os.path.isfile(p) and not p.endswith('.msgpack')),
+                    key=_ckpt_sort_key,
+                )
+                return bare_files
+
+            def _remap_state_dict_keys(d):
+                """Recursively remap DiTBlock_* → CheckpointDiTBlock_* in state dict."""
+                if isinstance(d, dict):
+                    new_d = {}
+                    for k, v in d.items():
+                        new_k = k
+                        if isinstance(k, str) and k.startswith('DiTBlock_') and not k.startswith('CheckpointDiTBlock_'):
+                            new_k = k.replace('DiTBlock_', 'CheckpointDiTBlock_')
+                        new_d[new_k] = _remap_state_dict_keys(v)
+                    return new_d
+                elif isinstance(d, (list, tuple)):
+                    return type(d)(_remap_state_dict_keys(item) for item in d)
                 else:
-                    restored_ckpt = None
-            except Exception as e:
-                log_stage(f"flax.checkpoints restore failed: {e}")
+                    return d
 
-        if restored_ckpt is not None:
-            state = state.replace(
-                params=restored_ckpt['params'],
-                opt_state=restored_ckpt['opt_state'],
-                step=resumed_step,
-            )
-            log_stage(f"Resumed train_state (params + optimizer) at step {resumed_step}")
+            def _restore_orbax_ckpt(ckpt_path, target):
+                """Restore an Orbax-format directory checkpoint."""
+                import orbax.checkpoint as ocp
+                checkpointer = ocp.PyTreeCheckpointer()
+                try:
+                    restored = checkpointer.restore(ckpt_path, item=target)
+                    log_stage(f"Orbax restore succeeded from {os.path.basename(ckpt_path)}")
+                    return restored
+                except Exception as e1:
+                    log_stage(f"Orbax typed restore failed ({e1}), trying untyped…")
+                    try:
+                        restored = checkpointer.restore(ckpt_path)
+                        log_stage(f"Orbax untyped restore succeeded from {os.path.basename(ckpt_path)}")
+                        return restored
+                    except Exception as e2:
+                        log_stage(f"Orbax untyped restore also failed: {e2}")
+                        return None
 
-        # Restore EMA params
-        ema_dir = os.path.join(args.ckpt_dir, "ema")
-        ema_msgpack = sorted(glob.glob(os.path.join(ema_dir, "checkpoint_*.msgpack")))
-        if ema_msgpack:
-            with open(ema_msgpack[-1], "rb") as f:
-                ema_params = flax.serialization.from_bytes(ema_params, f.read())
-            log_stage(f"Resumed EMA params from {ema_dir}")
-        elif checkpoints is not None:
-            try:
-                restored_ema = checkpoints.restore_checkpoint(ema_dir, ema_params)
-                if restored_ema is not ema_params:
-                    ema_params = restored_ema
+            def _restore_msgpack_ckpt(ckpt_path, template):
+                """Restore a msgpack/bare file checkpoint."""
+                with open(ckpt_path, "rb") as f:
+                    raw_bytes = f.read()
+                try:
+                    return flax.serialization.from_bytes(template, raw_bytes)
+                except (ValueError, KeyError) as e:
+                    log_stage(f"Strict restore failed ({e.__class__.__name__}), trying key remap…")
+                    raw_state_dict = flax.serialization.msgpack_restore(raw_bytes)
+                    remapped_state_dict = _remap_state_dict_keys(raw_state_dict)
+                    restored = flax.serialization.from_state_dict(template, remapped_state_dict)
+                    log_stage("Key remap successful (DiTBlock → CheckpointDiTBlock).")
+                    return restored
+
+            # ── Find the best checkpoint (highest step) across all formats ────
+            restored_ckpt = None
+            all_entries = _find_checkpoint_entries(args.ckpt_dir)
+
+            if all_entries:
+                latest_path, latest_kind = all_entries[-1]  # highest step
+                latest_step = _ckpt_sort_key(latest_path)
+                log_stage(f"Resuming from checkpoint: {os.path.basename(latest_path)} (kind={latest_kind}, step={latest_step}, loading on CPU)…")
+
+                if latest_kind == 'orbax':
+                    restored_ckpt = _restore_orbax_ckpt(latest_path, train_ckpt_template)
+                else:
+                    restored_ckpt = _restore_msgpack_ckpt(latest_path, train_ckpt_template)
+
+                if restored_ckpt is not None:
+                    resumed_step = int(restored_ckpt.get('step', 0))
+                    if resumed_step == 0:
+                        import re
+                        m = re.search(r'checkpoint_(\d+)', os.path.basename(latest_path))
+                        if m:
+                            resumed_step = int(m.group(1))
+            elif checkpoints is not None:
+                try:
+                    restored_ckpt = checkpoints.restore_checkpoint(args.ckpt_dir, train_ckpt_template)
+                    if restored_ckpt is not train_ckpt_template:
+                        resumed_step = int(restored_ckpt.get('step', 0))
+                    else:
+                        restored_ckpt = None
+                except Exception as e:
+                    log_stage(f"flax.checkpoints restore failed: {e}")
+
+            if restored_ckpt is not None:
+                state = state.replace(
+                    params=restored_ckpt['params'],
+                    opt_state=restored_ckpt['opt_state'],
+                    step=resumed_step,
+                )
+                log_stage(f"Resumed train_state (params + optimizer) at step {resumed_step}")
+
+            # Restore EMA params
+            ema_dir = os.path.join(args.ckpt_dir, "ema")
+            ema_entries = _find_checkpoint_entries(ema_dir)
+            if ema_entries:
+                ema_path, ema_kind = ema_entries[-1]
+                log_stage(f"Resuming EMA from: {os.path.basename(ema_path)} (kind={ema_kind})…")
+                if ema_kind == 'orbax':
+                    restored_ema = _restore_orbax_ckpt(ema_path, ema_params)
+                    if restored_ema is not None:
+                        ema_params = restored_ema
+                        log_stage(f"Resumed EMA params from {ema_dir} (Orbax)")
+                else:
+                    with open(ema_path, "rb") as f:
+                        ema_raw_bytes = f.read()
+                    try:
+                        ema_params = flax.serialization.from_bytes(ema_params, ema_raw_bytes)
+                    except (ValueError, KeyError):
+                        log_stage("EMA strict restore failed, trying key remap…")
+                        ema_state_dict = flax.serialization.msgpack_restore(ema_raw_bytes)
+                        remapped_ema_dict = _remap_state_dict_keys(ema_state_dict)
+                        ema_params = flax.serialization.from_state_dict(ema_params, remapped_ema_dict)
+                        log_stage("EMA key remap successful.")
                     log_stage(f"Resumed EMA params from {ema_dir}")
-            except Exception:
-                pass
+            elif checkpoints is not None:
+                try:
+                    restored_ema = checkpoints.restore_checkpoint(ema_dir, ema_params)
+                    if restored_ema is not ema_params:
+                        ema_params = restored_ema
+                        log_stage(f"Resumed EMA params from {ema_dir}")
+                except Exception:
+                    pass
 
-        if resumed_step == 0:
-            log_stage("No checkpoint found, starting fresh.")
+            if resumed_step == 0:
+                log_stage("No checkpoint found, starting fresh.")
 
+    # ── Replicate to TPU (moves data from CPU → TPU devices) ─────────────────
+    log_stage(f"Replicating state to {num_devices} local TPU devices…")
     state = replicate_tree(state)
     ema_params = replicate_tree(ema_params)
     rng = jax.random.split(rng, num_devices)
     ema_decay_rep = replicate_tree(jnp.float32(args.ema_decay))
     layersync_lambda_rep = replicate_tree(jnp.float32(args.layersync_lambda))
+    log_stage("Replication complete.")
 
     patch_dim = config["in_channels"] * config["patch_size"] ** 2
     n_patches = (config["input_size"] // config["patch_size"]) ** 2
@@ -1651,10 +1795,11 @@ def main():
     )
 
     # ── Data loading — fail-fast unless --mock-data is explicitly set ─────────
+    # Each process loads its own shard (grain.ShardByJaxProcess handles this)
     data_iterator = None
     try:
         dataloader = get_arrayrecord_dataloader(
-            data_pattern=args.data_path, batch_size=args.batch_size, is_training=True
+            data_pattern=args.data_path, batch_size=per_process_batch, is_training=True
         )
         data_iterator = iter(dataloader)
     except Exception as e:
@@ -1675,7 +1820,7 @@ def main():
     if args.val_data_path is not None:
         try:
             val_iterator = create_data_iterator(
-                data_pattern=args.val_data_path, batch_size=args.batch_size, is_training=False
+                data_pattern=args.val_data_path, batch_size=per_process_batch, is_training=False
             )
         except Exception as e:
             log_stage(f"Validation disabled. {e}")
@@ -2240,19 +2385,27 @@ def main():
             return
 
     # ── Checkpoint helpers ─────────────────────────────────────────────────────
+    def _ckpt_sort_key_fn(path):
+        """Extract numeric step from checkpoint filename for correct sorting."""
+        import re as _re
+        m = _re.search(r'checkpoint_(\d+)', os.path.basename(path))
+        return int(m.group(1)) if m else 0
+
     def _save_ckpt(ckpt_dir, target, step):
-        """Save checkpoint using flax.checkpoints or msgpack fallback."""
+        """Save checkpoint using msgpack (multi-host safe, no orbax sync)."""
         os.makedirs(ckpt_dir, exist_ok=True)
-        if checkpoints is not None:
-            checkpoints.save_checkpoint(ckpt_dir, target, step, keep=args.ckpt_keep, overwrite=True)
-        else:
-            import flax.serialization
-            path = os.path.join(ckpt_dir, f"checkpoint_{step}.msgpack")
-            with open(path, "wb") as f:
-                f.write(flax.serialization.to_bytes(target))
-            existing = sorted(glob.glob(os.path.join(ckpt_dir, "checkpoint_*.msgpack")))
-            while len(existing) > args.ckpt_keep:
-                os.remove(existing.pop(0))
+        import flax.serialization
+        path = os.path.join(ckpt_dir, f"checkpoint_{step}")
+        with open(path, "wb") as f:
+            f.write(flax.serialization.to_bytes(target))
+        # Clean up old checkpoints (match both bare and .msgpack formats)
+        existing = sorted(
+            [p for p in glob.glob(os.path.join(ckpt_dir, "checkpoint_*"))
+             if os.path.isfile(p)],
+            key=_ckpt_sort_key_fn,
+        )
+        while len(existing) > args.ckpt_keep:
+            os.remove(existing.pop(0))
 
     def _save_ckpt_full(state, ema_params, step, args):
         """Save full training state (params + optimizer + step) and EMA params."""
@@ -2292,8 +2445,8 @@ def main():
                     batch_y = jnp.array(batch[1])
                 else:
                     rng_mock, = jax.random.split(rng[0], 1)
-                    batch_x = jax.random.normal(rng_mock, (args.batch_size, n_patches, patch_dim))
-                    batch_y = jax.random.randint(rng_mock, (args.batch_size,), 0, 1000)
+                    batch_x = jax.random.normal(rng_mock, (per_process_batch, n_patches, patch_dim))
+                    batch_y = jax.random.randint(rng_mock, (per_process_batch,), 0, 1000)
 
                 batch_x = batch_x.reshape(num_devices, local_batch_size, n_patches, patch_dim)
                 batch_y = batch_y.reshape(num_devices, local_batch_size)
@@ -2314,8 +2467,8 @@ def main():
                         micro_y = jnp.array(batch[1])
                     else:
                         rng_mock, = jax.random.split(rng[0], 1)
-                        micro_x = jax.random.normal(rng_mock, (args.batch_size, n_patches, patch_dim))
-                        micro_y = jax.random.randint(rng_mock, (args.batch_size,), 0, 1000)
+                        micro_x = jax.random.normal(rng_mock, (per_process_batch, n_patches, patch_dim))
+                        micro_y = jax.random.randint(rng_mock, (per_process_batch,), 0, 1000)
 
                     micro_x = micro_x.reshape(num_devices, local_batch_size, n_patches, patch_dim)
                     micro_y = micro_y.reshape(num_devices, local_batch_size)
@@ -2330,13 +2483,13 @@ def main():
                 metrics = {"train/grad_norm": grad_norm}
             global_step += 1
 
-            # ── Periodic checkpoint save ──────────────────────────────────────
-            if args.ckpt_freq > 0 and global_step % args.ckpt_freq == 0:
+            # ── Periodic checkpoint save (main process only) ──────────────────
+            if args.ckpt_freq > 0 and global_step % args.ckpt_freq == 0 and is_main_process:
                 _save_ckpt_full(state, ema_params, global_step, args)
             accumulated_train_tflops += flops_per_train_step / 1e12
 
             # Async metric logging
-            if args.log_freq > 0 and global_step % args.log_freq == 0:
+            if args.log_freq > 0 and global_step % args.log_freq == 0 and is_main_process:
                 cpu_metrics = jax.tree_util.tree_map(lambda m: m[0], metrics)
                 t1 = time.time()
                 cpu_metrics["perf/train_step_time"] = (t1 - t0) / args.log_freq
@@ -2348,7 +2501,8 @@ def main():
 
             # Validation: vanilla SiT objective (no grads)
             if val_iterator is not None and args.eval_freq > 0 and global_step % args.eval_freq == 0:
-                print(f"Step {global_step}: Evaluating validation loss over {args.eval_batches} batch(es)...")
+                if is_main_process:
+                    print(f"Step {global_step}: Evaluating validation loss over {args.eval_batches} batch(es)...")
                 metric_sums = {}
                 for _ in range(args.eval_batches):
                     val_batch, val_iterator = next_validation_batch(
@@ -2380,33 +2534,49 @@ def main():
                 except Exception as exc:
                     log_stage(f"BLOCKCORR skipped: {exc}")
 
-            # Sample preview: uses EMA params and configurable num_steps
+            # Sample preview: ALL workers participate in pmap'd sampling,
+            # only main process decodes (CPU) and logs to wandb.
             if args.sample_freq > 0 and global_step % args.sample_freq == 0:
-                print(f"Step {global_step}: Generating sample previews "
-                      f"({args.sample_num_steps} steps, cfg={args.sample_cfg_scale})...")
-                sample_rng, = jax.random.split(rng[0], 1)
-                sample_classes = jax.random.randint(sample_rng, (4,), 0, 1000)
-                # Use EMA params for sample generation (paper-faithful eval)
-                single_ema_params = jax.tree_util.tree_map(lambda w: w[0], ema_params)
-                latents_dev = sample_latents_jitted(single_ema_params, sample_classes, sample_rng)
+                if is_main_process:
+                    print(f"Step {global_step}: Generating sample previews "
+                          f"({args.sample_num_steps} steps, cfg={args.sample_cfg_scale})...")
+                # All workers must participate in pmap'd sampling
+                sample_rng_base = jax.random.fold_in(rng[0], jnp.uint32(global_step & 0xFFFFFFFF))
+                sample_classes_pmapped = jax.vmap(
+                    lambda key: jax.random.randint(key, (1,), 0, 1000), in_axes=0
+                )(rng)  # (num_devices, 1)
+                sample_latents_pmapped_result = fid_sample_latents_pmapped(
+                    ema_params, sample_classes_pmapped,
+                    jax.vmap(lambda key: jax.random.fold_in(key, jnp.uint32(global_step & 0xFFFFFFFF)))(rng)
+                )  # (num_devices, 1, 4, 32, 32)
+                if is_main_process:
+                    # Move to CPU immediately
+                    z_cpu = np.asarray(jax.device_get(sample_latents_pmapped_result), dtype=np.float32)
+                    z_cpu = z_cpu.reshape(-1, 4, 32, 32)[:4]  # Take first 4 samples
+                    classes_cpu = np.asarray(jax.device_get(sample_classes_pmapped)).flatten()[:4]
 
-                def _bg_log(z_dev, classes, target_step):
-                    z = np.asarray(jax.device_get(z_dev), dtype=np.float32)
-                    classes = jax.device_get(classes)
-                    images = decode_latents_batched(z, args.vae_decode_batch_size)
-                    images = (images * 255).astype(np.uint8)
-                    safe_wandb_log({
-                        "train/step": target_step,
-                        "samples": [wandb.Image(img, caption=f"Class {cls}")
-                                    for img, cls in zip(images, classes)],
-                    }, step=target_step)
+                    def _bg_log(z_np, classes_np, target_step):
+                        """Background VAE decode + wandb log. Uses CPU subprocess to avoid TPU desync."""
+                        try:
+                            vae_sub = VAEDecodeSubprocess(args.vae_model, args.vae_hf_config)
+                            images = vae_sub.decode(z_np)
+                            vae_sub.shutdown()
+                            images = (images * 255).astype(np.uint8)
+                            safe_wandb_log({
+                                "train/step": target_step,
+                                "samples": [wandb.Image(img, caption=f"Class {cls}")
+                                            for img, cls in zip(images, classes_np)],
+                            }, step=target_step)
+                        except Exception as exc:
+                            log_stage(f"[SAMPLE] preview failed: {exc}")
 
-                threading.Thread(target=_bg_log,
-                                 args=(latents_dev, sample_classes, global_step),
-                                 daemon=True).start()
+                    threading.Thread(target=_bg_log,
+                                     args=(z_cpu, classes_cpu, global_step),
+                                     daemon=True).start()
 
-    # ── Final checkpoint save ──────────────────────────────────────────────────
-    _save_ckpt_full(state, ema_params, global_step, args)
+    # ── Final checkpoint save (main process only) ─────────────────────────────
+    if is_main_process:
+        _save_ckpt_full(state, ema_params, global_step, args)
     if _flax_decode_cache[0] is not None and isinstance(_flax_decode_cache[0], VAEDecodeSubprocess):
         _flax_decode_cache[0].shutdown()
     if _is_worker[0] is not None:
